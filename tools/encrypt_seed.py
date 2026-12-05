@@ -64,6 +64,11 @@ def source_id(r, seen):
 
 def build(fin, cfg, template):
     rows = list(csv.DictReader(open(os.path.join(fin, 'transactions.csv'), newline='')))
+    br = os.path.join(fin, 'bulk_rules.py')     # the owner's standing categorisation rules (private, idempotent)
+    if os.path.exists(br):
+        import importlib.util
+        sp = importlib.util.spec_from_file_location('bulk_rules_' + hashlib.md5(os.path.abspath(br).encode()).hexdigest()[:6], br)
+        mod = importlib.util.module_from_spec(sp); sp.loader.exec_module(mod); mod.apply_rows(rows)
     props = cfg['properties']
     prop_by_alias = {a: p['id'] for p in props for a in p['aliases']}
     prop_by_tag = {p['tag']: p['id'] for p in props}
@@ -99,8 +104,15 @@ def build(fin, cfg, template):
         for s in csv.DictReader(open(path, newline='')):
             sched[(s['mortgage'], s['date'][:7])] = s
 
-    def biz_of(r, tags, prop):
+    primary_biz = {}
+    for b_ in cfg['businesses']:
+        if b_.get('type') == 't2125' and not b_.get('vehicle') and b_.get('owner') and b_['owner'] not in primary_biz: primary_biz[b_['owner']] = b_['id']
+    OWNER_BIZ_CATS = ('Meals & Entertainment', 'Supplies', 'Other Business Expenses')   # business costs with no business named: the owner's main business
+    acc_owner0 = {'a' + f['code']: f.get('owner', '') for f in cfg['funding_accounts']}
+
+    def biz_of(r, tags, prop, owner=''):
         c = r['category']
+        if c in OWNER_BIZ_CATS and (r['business_personal'] or '').startswith('Business'): return primary_biz.get(owner, 'personal')
         if 'rental-house1' in tags or prop == 'house1': return 'house1'
         if 'rental-apt1' in tags or prop == 'apt1': return 'apt1'
         if c == 'Rental Income': return prop or 'personal'
@@ -127,6 +139,9 @@ def build(fin, cfg, template):
             return '1095'
         if c.startswith('Business Capital'): return '3200'
         if c == 'Loan Payment': return '2300'
+        if c == 'Meals & Entertainment': return '5110'
+        if c == 'Supplies' and biz != 'personal': return '5170'
+        if c == 'Other Business Expenses' and biz != 'personal': return '5300'
         if c == 'Vehicle/Turo':
             return '5285' if 'fuel' in sub.lower() else '5280'
         if c == 'Materials' and biz == 'etsy': return '5000'
@@ -140,6 +155,7 @@ def build(fin, cfg, template):
         return '7900' if amt < 0 else '4900'
 
     txns, seq, stats = [], 0, {'mortgage_split': 0, 'mortgage_unsplit': 0}
+    pending_twins = []
     used_ids, seen_sid = set(), {}
     for r in sorted(rows, key=lambda r: r['date']):
         amt = r2(r['amount'])
@@ -152,7 +168,7 @@ def build(fin, cfg, template):
             for tg, pid in prop_by_tag.items():
                 if tg in tags: prop = pid
         fcode = funding(r)
-        biz = biz_of(r, tags, prop)
+        biz = biz_of(r, tags, prop, owner)
         hst = r2(r['tax']) if (r['tax'] or '').strip() not in ('', '0', '0.00') else 0
         memo = '; '.join(x for x in [r['subcategory'].strip(), r['notes'].strip()] if x)
         seq += 1
@@ -184,6 +200,21 @@ def build(fin, cfg, template):
             if code not in codes: code = '7900' if amt < 0 else '4900'
             t['splits'] = [{'cat': A(code), 'amount': -amt, 'hst': hst}]
         txns.append(t)
+        ao = acc_owner0.get(t['acct'], '')
+        if t['biz'] == 'turo' and ao and ao != owner and 'splits' in t:
+            # Turo item (belongs to `owner`'s T2125) that moved through the OTHER spouse's account: keep the bank leg with the
+            # account holder (Dr/Cr spouse clearing 1096) and add a twin owned by the Turo owner (Dr/Cr clearing, income/expense).
+            a_ = t['amount']
+            twin = {'id': t['id'] + '_sp', 'sid': t['sid'] + '-sp', 'twinOf': t['sid'], 'seq': 0, 'date': t['date'], 'payee': t['payee'], 'owner': owner, 'kind': 'entry',
+                    'acct': A('1096'), 'amount': a_, 'biz': 'turo', 'prop': '', 'tags': list(dict.fromkeys(t['tags'] + ['spouse-funding'])),
+                    'memo': 'Paid through the other spouse\'s account: due from/to spouse via clearing account 1096 (' + t['sid'][:8] + ')', 'receipt': t['receipt'], 'ded': t['ded'],
+                    'review': False, 'clr': {}, 'statementRef': '', 'src': dict(t['src']), 'splits': [dict(x) for x in t['splits']]}
+            t['owner'] = ao; t['biz'] = 'personal'; t['splits'] = [{'cat': A('1096'), 'amount': -a_, 'hst': 0}]
+            t['memo'] = (t['memo'] + '; ' if t['memo'] else '') + 'Turo item (the Turo owner\'s business) paid through this account - spouse clearing 1096; twin entry carries the income/expense'
+            pending_twins.append(twin); stats['turo_cross_spouse_twins'] = stats.get('turo_cross_spouse_twins', 0) + 1
+
+    for tw in pending_twins:
+        seq += 1; tw['seq'] = seq; txns.append(tw)
 
     # spouse-to-spouse chequing transfers: two statement lines -> ONE transfer
     groups = {}

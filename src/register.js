@@ -256,7 +256,7 @@ export function applyRule(books, t, desc) {
   const s = r.set || {};
   if (s.payee) t.payee = s.payee;
   if (s.cat && t.splits && t.splits.length === 1) t.splits[0].cat = s.cat;
-  if (s.owner) t.owner = s.owner; if (s.biz) t.biz = s.biz; if (s.prop) t.prop = s.prop;
+  if (s.owner) t.owner = s.owner; if (s.biz) t.biz = s.biz; else if (s.bizByOwner && s.bizByOwner[t.owner]) t.biz = s.bizByOwner[t.owner]; if (s.prop) t.prop = s.prop;
   if (s.tags) t.tags = [...new Set([...(t.tags || []), ...s.tags.split(',').map(x => x.trim()).filter(Boolean)])];
   if (s.memo) t.memo = (t.memo ? t.memo + '; ' : '') + s.memo;
   return r;

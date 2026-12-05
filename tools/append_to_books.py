@@ -54,6 +54,9 @@ def main():
     ap.add_argument('--config', default=None)
     ap.add_argument('--dry-run', action='store_true', help='print counts only; write/commit/push nothing')
     ap.add_argument('--no-push', action='store_true', help='write data/books.enc and commit, but do not push')
+    ap.add_argument('--apply-csv-changes', action='store_true', help='also push CATEGORY/OWNER changes of rows already in the books (see baseline)')
+    ap.add_argument('--baseline-csv', default=None, help='the transactions.csv BEFORE the change (used to tell an untouched app row from one the user edited)')
+    ap.add_argument('--patch', default=None, help='JSON config patch (people/businesses/rules) with expect-guards; applied once per patch id')
     ap.add_argument('--remote', default='origin'); ap.add_argument('--branch', default='main')
     ap.add_argument('--input-enc', default=None, help='TEST ONLY: read this file instead of origin/main and write to --output-enc')
     ap.add_argument('--output-enc', default=None, help='TEST ONLY: write here and skip git entirely')
@@ -137,6 +140,69 @@ def main():
                 e.setdefault('clr', {}).setdefault(ac, v)
             e['statementRef'] = ref; e['syncedStmt'] = ref; status_updates += 1
 
+    # 3b. optional: push category/owner changes of existing rows (only rows the user has NOT edited in the app)
+    upd = {'rows_changed_in_csv': 0, 'rows_updated': 0, 'skipped_user_edited': 0, 'skipped_missing_account': 0}
+    updated_sids = set()
+    if a.apply_csv_changes:
+        if not a.baseline_csv: sys.exit('--apply-csv-changes needs --baseline-csv (the CSV as it was when the app copy was last in sync)')
+        import tempfile, shutil
+        with tempfile.TemporaryDirectory() as td:
+            for f in os.listdir(a.finance_dir):
+                if f.endswith(('.csv', '.xlsx', '.json')) and f != 'transactions.csv':
+                    try: os.symlink(os.path.join(a.finance_dir, f), os.path.join(td, f))
+                    except OSError: pass
+            shutil.copy(a.baseline_csv, os.path.join(td, 'transactions.csv'))   # no bulk_rules.py here -> the pre-change mapping
+            old_mapped, _ = es.build(td, cfg, es.load_template())
+        O = {m_['sid']: m_ for m_ in old_mapped['txns']}
+        def tracked(t):
+            return {'owner': t.get('owner'), 'biz': t.get('biz'), 'prop': t.get('prop') or '', 'tags': sorted(set(t.get('tags') or [])), 'review': bool(t.get('review')),
+                    'splits': [(x.get('cat'), round(float(x.get('amount', 0)), 2), round(float(x.get('hst') or 0), 2)) for x in (t.get('splits') or [])], 'ded': bool(t.get('ded')), 'payee': t.get('payee'),
+                    'acct': t.get('acct'), 'amount': round(float(t.get('amount', 0)), 2)}
+        for m_ in M:
+            e = by_sid.get(m_['sid'])
+            if e is None or m_['sid'] not in O or m_.get('twinOf'): continue
+            o_ = O[m_['sid']]
+            if tracked(o_) == tracked(m_): continue
+            upd['rows_changed_in_csv'] += 1
+            if tracked(e) != tracked(o_): upd['skipped_user_edited'] += 1; continue          # the user touched this row in the app
+            if any(x['cat'] not in acct_ids for x in m_['splits']): upd['skipped_missing_account'] += 1; continue
+            for k in ('owner', 'biz', 'prop', 'ded', 'review'): e[k] = m_[k]
+            e['tags'] = list(m_['tags']); e['splits'] = [dict(x) for x in m_['splits']]
+            if e.get('memo') == o_.get('memo'): e['memo'] = m_['memo']
+            e['src'] = dict(e.get('src') or {}, **{k: v for k, v in (m_.get('src') or {}).items() if k in ('category', 'business_personal', 'tax_deductible')})
+            e['bulkUpdated'] = dt.date.today().isoformat()
+            upd['rows_updated'] += 1; updated_sids.add(m_['sid'])
+    # cross-spouse twin rows follow their base row: add only when the base row was updated or is being added
+    new_sids = {n['sid'] for n in new}; keep = []
+    for n in new:
+        if n.get('twinOf') and n['twinOf'] not in updated_sids and n['twinOf'] not in new_sids: upd['twin_skipped_base_not_updated'] = upd.get('twin_skipped_base_not_updated', 0) + 1; continue
+        keep.append(n)
+    new = keep
+
+    # 3c. config patch (people / businesses / rules) - guarded and applied once
+    patch_stats = {}
+    if a.patch:
+        P = json.load(open(a.patch)); pid = P['id']; applied = books['meta'].setdefault('patchesApplied', [])
+        if pid in applied: patch_stats['already_applied'] = True
+        else:
+            ch = []
+            for coll, key in (('people', 'people'), ('businesses', 'businesses')):
+                for pit in P.get(key, []):
+                    obj = next((x for x in books[coll] if x['id'] == pit['id']), None)
+                    if obj is None: patch_stats[f'{coll}:{pit["id"]}'] = 'missing'; continue
+                    exp = pit.get('expect', {})
+                    if any(obj.get(k) != v for k, v in exp.items()): patch_stats[f'{coll}:{pit["id"]}'] = 'skipped (changed in app)'; continue
+                    obj.update(pit['set']); ch.append(f'{coll}:{pit["id"]}'); patch_stats[f'{coll}:{pit["id"]}'] = 'updated'
+            have = {r_['id'] for r_ in books.get('rules', [])}
+            for r_ in P.get('rules_add', []):
+                if r_['id'] not in have: books.setdefault('rules', []).append(r_); ch.append('rule:' + r_['id'])
+            for pit in P.get('rules_update', []):
+                r_ = next((x for x in books.get('rules', []) if x['id'] == pit['id']), None)
+                if r_ is None or any(r_.get('set', {}).get(k) != v for k, v in pit.get('expect_set', {}).items()): patch_stats['rule:' + pit['id']] = 'skipped'; continue
+                r_.setdefault('set', {}).update(pit['set']); ch.append('rule:' + pit['id'])
+            patch_stats['changed'] = len(ch); patch_stats['rules_added'] = sum(1 for c in ch if c.startswith('rule:') and c[5:] not in {x['id'] for x in P.get('rules_update', [])})
+            if ch: applied.append(pid)
+
     # 4. new rows: dedupe against receipts already in the app, validate, append
     seq = int(books['meta'].get('seq') or 0); seq = max([seq] + [int(t.get('seq') or 0) for t in T])
     used_ids = set(by_id); matched = 0; dup_flag = 0; added = 0; fixed_cats = 0
@@ -188,7 +254,8 @@ def main():
              'matched_existing_receipts': matched, 'possible_duplicates_flagged': dup_flag, 'reconciled_status_updates': status_updates,
              'skipped_deleted_in_app': skipped_deleted, 'partial_pairs_skipped': partial, 'unknown_account_or_category': fixed_cats,
              'added_by_account_month': {f'{ac}|{mo}': n for (ac, mo), n in sorted(added_by.items())}}
-    changed = added + backfilled + status_updates + matched
+    stats.update(upd); stats['patch'] = patch_stats
+    changed = added + backfilled + status_updates + matched + upd['rows_updated'] + (1 if patch_stats.get('changed') else 0)
     stats['dry_run'] = bool(a.dry_run); stats['will_write'] = bool(changed)
     if a.dry_run or not changed:
         print(json.dumps(stats, indent=1))
@@ -212,7 +279,7 @@ def main():
     if r.returncode:
         git('checkout', '--', 'data/books.enc'); sys.exit('pre-push check failed - nothing committed')
     git('add', 'data/books.enc')
-    git('commit', '-q', '-m', f'Append data (encrypted): {added} new, {matched} matched, {status_updates + backfilled} updated')
+    git('commit', '-q', '-m', f'Append data (encrypted): {added} new, {matched} matched, {status_updates + backfilled + upd["rows_updated"]} updated')
     stats['commit'] = git('rev-parse', '--short', 'HEAD').stdout.strip()
     if not a.no_push:
         p = git('push', a.remote, 'HEAD:' + a.branch, check=False)
