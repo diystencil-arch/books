@@ -71,7 +71,13 @@ export function allPostings(books, f = {}) {
 
 export function balances(books, f = {}) {
   const b = {}; for (const p of allPostings(books, f)) b[p.acct] = r2((b[p.acct] || 0) + p.amount);
-  if (!f.from) for (const a of books.accounts) if (a.opening && a.opening.amount && (!f.to || a.opening.date <= f.to) && (!f.owner || f.owner === 'all' || !a.owner || a.owner === f.owner)) b[a.id] = r2((b[a.id] || 0) + +a.opening.amount);
+  if (!f.from) {
+    const eq = idx(books).role.openingEquity;
+    for (const a of books.accounts) if (a.opening && a.opening.amount && (!f.to || a.opening.date <= f.to) && (!f.owner || f.owner === 'all' || !a.owner || a.owner === f.owner)) {
+      b[a.id] = r2((b[a.id] || 0) + +a.opening.amount);
+      if (eq) b[eq] = r2((b[eq] || 0) - +a.opening.amount);   // offset to Opening balance equity so the books balance
+    }
+  }
   return b;
 }
 // natural-sign display: assets/expenses debit-positive; liab/equity/income credit-positive
