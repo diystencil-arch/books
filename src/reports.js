@@ -34,7 +34,7 @@ export function renderReports(root, name, arg, params) {
     h('button', { class: 'btn', onclick: () => window.print() }, 'Print'));
   const ownerLabel = S.ui.owner === 'all' ? 'Household (both spouses)' : personName(S.ui.owner);
   const head = h('div', { class: 'report-head' }, h('h1', null, model.title), h('p', { class: 'muted' }, `${ownerLabel} · ${from || 'beginning'} to ${to || 'today'}${RP.biz !== 'all' && !model.noBiz ? ' · ' + bizName(RP.biz) : ''}`), model.note ? h('p', { class: 'muted small' }, model.note) : null);
-  root.replaceChildren(h('div', { class: 'page-head no-print' }, h('a', { href: '#/reports', class: 'link' }, '‹ All reports')), tools, h('div', { class: 'card report' }, head, model.extra || null, renderTable(model, f)));
+  root.replaceChildren(h('div', { class: 'page-head no-print' }, h('a', { href: '#/reports', class: 'link' }, '‹ All reports')), tools, h('div', { class: 'card report' }, head, model.extra ? h('details', { class: 'no-print tax-details', open: model.extra.childElementCount <= 3 || null }, h('summary', null, 'Manual inputs — CCA, vehicle business-use %, HST adjustments'), model.extra) : null, renderTable(model, f)));
 }
 
 function renderIndex(root) {

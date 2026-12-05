@@ -110,3 +110,4 @@ table.grid{width:100%;border-collapse:collapse}
 @media (max-width:1100px){.dash-grid{grid-template-columns:1fr 1fr}.span2{grid-column:span 2}.rec-summary{grid-template-columns:1fr 1fr}}
 @media (max-width:760px){.sidenav{position:fixed;left:-240px;z-index:40;transition:left .2s}body.nav-open .sidenav{left:0}.menu{display:inline-block}.dash-grid{grid-template-columns:1fr}.span2{grid-column:auto}main{padding:14px}}
 @media print{.sidenav,.topbar,.no-print,#toasts{display:none!important}main{padding:0}.card{border:0;box-shadow:none}body{background:#fff}.report-table td:first-child{min-width:0}}
+.tax-details{margin-bottom:14px}.tax-details summary{cursor:pointer;font-weight:600;color:var(--blue);margin-bottom:8px}
