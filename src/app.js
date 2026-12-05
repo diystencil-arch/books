@@ -3,7 +3,7 @@ import { S, onChange, unlockBytes, createNew, undo, redo, lock, idbGet, saveNow,
 import { invalidate, uid } from './ledger.js';
 import { COA_TEMPLATE } from './coa_template.js';
 import { B, ownerOptions, years } from './common.js';
-import { fetchRemoteBytes, syncToGitHub, ghConf } from './sync.js';
+import { fetchRemoteBytes, syncToGitHub, ghConf, gitBlobSha } from './sync.js';
 import { decrypt } from './crypto.js';
 import { renderDashboard } from './dashboard.js';
 import { renderRegister, renderRules, setRegisterFilter } from './register.js';
@@ -36,13 +36,23 @@ function showUnlock(local, remote) {
   const form = h('form', { class: 'unlock-form', onsubmit: async e => {
     e.preventDefault(); err.textContent = ''; btn.disabled = true; btn.textContent = 'Decrypting…';
     try {
-      const cands = [];
-      for (const [src, bytes] of [['local', local], ['remote', remote]]) if (bytes) { try { const r = await decrypt(bytes, pass.value); cands.push({ src, bytes, at: r.data.meta?.savedAt || '' }); } catch (x) { cands.push({ src, fail: true }); } }
-      const ok = cands.filter(c => !c.fail).sort((a, b) => b.at.localeCompare(a.at));
-      if (!ok.length) throw new Error('Wrong passphrase');
-      await unlockBytes(ok[0].bytes, pass.value);
-      if (ok[0].src === 'remote') await saveNow();
-      else if (remote && ok.some(c => c.src === 'remote') && ok[0].at > ok.find(c => c.src === 'remote').at) setTimeout(() => toast('This browser has changes newer than the GitHub copy — use Sync to publish them.'), 600);
+      const tryDec = async bytes => { if (!bytes) return null; try { return { bytes, ...(await decrypt(bytes, pass.value)) }; } catch (x) { return null; } };
+      const L = await tryDec(local), R = await tryDec(remote);
+      if (!L && !R) throw new Error('Wrong passphrase');
+      const rsha = remote ? await gitBlobSha(remote) : '';
+      let use = L || R, note = '';
+      if (L && R) {
+        const lm = L.data.meta || {};
+        if (lm.baseSha && lm.baseSha === rsha) use = L;                       // same GitHub version as the one this copy came from
+        else if (!lm.dirty) { use = R; note = 'Loaded the newer encrypted books from GitHub.'; }   // no unsynced edits: take the new data
+        else { use = L; note = 'WARNING: newer books exist on GitHub, but this browser has unsynced edits, so they were kept. Export a backup, then use Settings → "Load GitHub copy" to take the newer data (your local edits would be discarded).'; }
+      } else if (!L && R) { use = R; }
+      await unlockBytes(use.bytes, pass.value);
+      if (use === R) { S.books.meta.baseSha = rsha; S.books.meta.dirty = false; await saveNow(); }
+      else if (remote && !S.books.meta.baseSha && !S.books.meta.dirty && L && rsha) { S.books.meta.baseSha = rsha; await saveNow(); }
+      S.staleRemote = !!(L && R && use === L && S.books.meta.baseSha !== rsha);
+      S.remoteBytes = remote || null; S.remoteSha = rsha;
+      if (note) setTimeout(() => (note.startsWith('WARNING') ? modal('Newer books on GitHub', h('p', null, note), [{ label: 'OK', cls: 'primary' }]) : toast(note)), 500);
       startApp();
     } catch (x) { err.textContent = x.message; btn.disabled = false; btn.textContent = 'Unlock'; pass.select(); }
   } }, field('Passphrase', pass), err, btn);

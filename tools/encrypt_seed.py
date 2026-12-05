@@ -49,6 +49,12 @@ PERSONAL_MAP = [  # (category startswith, account code)
 RENTAL_MAP = [('Property Tax', '6080'), ('Utilities', '6100'), ('Insurance', '6010'), ('Condo Fees', '6050'),
               ('Home', '6060'), ('Household', '6060'), ('Repairs', '6060'), ('Advertising', '6000')]
 
+def stable_id(r, used):
+    base = 't_' + hashlib.sha1('|'.join([r['date'], r['vendor'], r['amount'], r['account'], r['statement_ref'], r['notes'][:120]]).encode()).hexdigest()[:10]
+    i, k = base, 1
+    while i in used: k += 1; i = f'{base}_{k}'
+    used.add(i); return i
+
 def build(fin, cfg, template):
     rows = list(csv.DictReader(open(os.path.join(fin, 'transactions.csv'), newline='')))
     props = cfg['properties']
@@ -127,6 +133,7 @@ def build(fin, cfg, template):
         return '7900' if amt < 0 else '4900'
 
     txns, seq, stats = [], 0, {'mortgage_split': 0, 'mortgage_unsplit': 0}
+    used_ids = set()
     for r in sorted(rows, key=lambda r: r['date']):
         amt = r2(r['amount'])
         tags = [t.strip() for t in (r['tags'] or '').split(';') if t.strip()]
@@ -142,10 +149,10 @@ def build(fin, cfg, template):
         hst = r2(r['tax']) if (r['tax'] or '').strip() not in ('', '0', '0.00') else 0
         memo = '; '.join(x for x in [r['subcategory'].strip(), r['notes'].strip()] if x)
         seq += 1
-        t = {'id': 't_s%04d' % seq, 'seq': seq, 'date': r['date'], 'payee': r['vendor'], 'owner': owner, 'kind': 'entry',
+        t = {'id': stable_id(r, used_ids), 'seq': seq, 'date': r['date'], 'payee': r['vendor'], 'owner': owner, 'kind': 'entry',
              'acct': A(fcode), 'amount': amt, 'biz': biz, 'prop': prop, 'tags': tags, 'memo': memo,
              'receipt': os.path.basename(r['receipt_file']) if r['receipt_file'] else '',
-             'ded': bool(re.match(r'^(Y|Partial)', r['tax_deductible'] or '')), 'review': 'needs-review' in tags,
+             'ded': bool(re.match(r'^(Y|Partial)', r['tax_deductible'] or '')), 'review': ('needs-review' in tags or 'owner-check' in tags),
              'clr': {A(fcode): 'C'} if r['reconciled'] == 'Y' else {}, 'statementRef': r['statement_ref'],
              'src': {'payment_method': r['payment_method'], 'receipt_ref': r['receipt_ref'], 'category': r['category'],
                      'business_personal': r['business_personal'], 'tax_deductible': r['tax_deductible']}}
@@ -170,6 +177,29 @@ def build(fin, cfg, template):
             if code not in codes: code = '7900' if amt < 0 else '4900'
             t['splits'] = [{'cat': A(code), 'amount': -amt, 'hst': hst}]
         txns.append(t)
+
+    # spouse-to-spouse chequing transfers: two statement lines -> ONE transfer
+    groups = {}
+    for t in txns:
+        for tg in t['tags']:
+            if tg.startswith('xfer-pair-'): groups.setdefault(tg, []).append(t)
+    acc_owner = {'a' + f['code']: f.get('owner', '') for f in cfg['funding_accounts']}
+    drop_ids, pairs = set(), 0
+    for tg, g in groups.items():
+        if len(g) != 2: continue
+        src = next((x for x in g if x['amount'] < 0), None); dst = next((x for x in g if x['amount'] > 0), None)
+        if not src or not dst or abs(src['amount'] + dst['amount']) > 0.005: continue
+        a = abs(src['amount'])
+        src['splits'] = [{'cat': dst['acct'], 'amount': a, 'hst': 0}]
+        src['clr'] = dict(dst['clr'], **src['clr'])
+        src['tags'] = [x for x in dict.fromkeys(src['tags'] + dst['tags']) if x != 'needs-review']
+        src['review'] = False; src['biz'] = 'personal'; src['prop'] = ''
+        src['memo'] = 'Transfer between the two chequing accounts (one entry; both statement lines matched by shared bank reference)'
+        nm = lambda aid: next((p['name'] for p in cfg['people'] if p['id'] == acc_owner.get(aid)), 'account')
+        src['payee'] = 'Transfer: ' + nm(src['acct']) + ' chequing \u2192 ' + nm(dst['acct']) + ' chequing'
+        drop_ids.add(dst['id']); pairs += 1
+    txns = [t for t in txns if t['id'] not in drop_ids]
+    stats['spouse_transfers_paired'] = pairs
 
     # openings
     om = cfg.get('openings_map', {})
@@ -198,7 +228,7 @@ def build(fin, cfg, template):
 
     people = cfg['people']
     books = {
-        'meta': {'version': 1, 'created': dt.datetime.now(dt.timezone.utc).isoformat(), 'savedAt': dt.datetime.now(dt.timezone.utc).isoformat(),
+        'meta': {'version': 1, 'rev': dt.datetime.now(dt.timezone.utc).isoformat(), 'created': dt.datetime.now(dt.timezone.utc).isoformat(), 'savedAt': dt.datetime.now(dt.timezone.utc).isoformat(),
                  'seq': seq, 'source': 'tools/encrypt_seed.py', 'dirty': False},
         'settings': {'fiscalYearStart': '01-01', 'lockDate': '', 'currency': 'CAD', 'province': 'ON'},
         'people': people, 'businesses': cfg['businesses'],
@@ -242,6 +272,8 @@ def load_open_items(fin, cfg, txns):
         for row in wb['Missing Transactions'].iter_rows(min_row=2, values_only=True):
             if not any(row): continue
             acct, period, cnt, wd, dep, issue, own, status, ans = (list(row) + [None] * 9)[:9]
+            loaded = any(str(acct).startswith(p['name'] + ' CIBC') for p in cfg['people'])
+            if loaded: status, ans = 'Done', 'Statement lines loaded into the books on 2026-12-04 (unknown items are in For review).'
             out.append({'id': 'oi_t%03d' % len(out), 'type': 'transaction', 'area': s(acct), 'date': s(period), 'amount': '',
                         'description': f'Lines: {s(cnt)} · withdrawals/gap: {s(wd)} · deposits: {s(dep)}', 'question': s(issue), 'owner': owner(own), 'status': s(status) or 'Open', 'answer': s(ans), 'txns': []})
     return out

@@ -3,6 +3,12 @@ import { encryptedBytes, S } from './store.js';
 import { toBase64, fromBase64 } from './crypto.js';
 
 const LS = 'books.github';
+// git blob sha of a file (what the GitHub contents API reports as `sha`), computed locally with WebCrypto
+export async function gitBlobSha(bytes) {
+  const head = new TextEncoder().encode('blob ' + bytes.length + '\0');
+  const all = new Uint8Array(head.length + bytes.length); all.set(head, 0); all.set(bytes, head.length);
+  return [...new Uint8Array(await crypto.subtle.digest('SHA-1', all))].map(b => b.toString(16).padStart(2, '0')).join('');
+}
 export function ghConf() {
   let c = {}; try { c = JSON.parse(localStorage.getItem(LS) || '{}'); } catch (e) {}
   const m = location.hostname.match(/^([^.]+)\.github\.io$/);
@@ -38,17 +44,22 @@ export async function fetchRemoteBytes() {
   } catch (e) { return null; }
 }
 
-export async function syncToGitHub(message) {
+export async function syncToGitHub(message, force = false) {
   const c = ghConf();
   if (!c.repo || !c.token) throw new Error('Set the repository and a fine-grained token in Settings → GitHub sync first.');
   const bytes = await encryptedBytes();
   let sha;
   const g = await api(`/repos/${c.repo}/contents/${c.path}?ref=${encodeURIComponent(c.branch)}`);
   if (g.ok) sha = (await g.json()).sha; else if (g.status !== 404) throw new Error('GitHub read failed: HTTP ' + g.status);
+  if (!force && sha && S.books.meta.baseSha && sha !== S.books.meta.baseSha) {
+    const e = new Error('The books on GitHub changed since this browser last loaded them. Sync was stopped so nothing is overwritten. In Settings, choose "Load GitHub copy" (discards local edits) or "Sync anyway".');
+    e.code = 'STALE'; throw e;
+  }
   const body = { message: message || 'Update encrypted books', content: toBase64(bytes), branch: c.branch };
   if (sha) body.sha = sha;
   const p = await api(`/repos/${c.repo}/contents/${c.path}`, { method: 'PUT', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } });
   if (!p.ok) { let m = ''; try { m = (await p.json()).message; } catch (e) {} throw new Error('GitHub write failed: HTTP ' + p.status + ' ' + m); }
-  S.books.meta.dirty = false; S.books.meta.lastSync = new Date().toISOString();
-  return (await p.json()).commit?.sha;
+  const pj = await p.json();
+  S.books.meta.dirty = false; S.books.meta.lastSync = new Date().toISOString(); S.books.meta.baseSha = pj.content?.sha || S.books.meta.baseSha;
+  return pj.commit?.sha;
 }
