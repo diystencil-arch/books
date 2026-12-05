@@ -157,7 +157,7 @@ def main():
         def tracked(t):
             return {'owner': t.get('owner'), 'biz': t.get('biz'), 'prop': t.get('prop') or '', 'tags': sorted(set(t.get('tags') or [])), 'review': bool(t.get('review')),
                     'splits': [(x.get('cat'), round(float(x.get('amount', 0)), 2), round(float(x.get('hst') or 0), 2)) for x in (t.get('splits') or [])], 'ded': bool(t.get('ded')), 'payee': t.get('payee'),
-                    'acct': t.get('acct'), 'amount': round(float(t.get('amount', 0)), 2)}
+                    'acct': t.get('acct'), 'amount': round(float(t.get('amount', 0)), 2), 'memo': (t.get('memo') or '')}
         for m_ in M:
             e = by_sid.get(m_['sid'])
             if e is None or m_['sid'] not in O or m_.get('twinOf'): continue
@@ -200,6 +200,13 @@ def main():
                 r_ = next((x for x in books.get('rules', []) if x['id'] == pit['id']), None)
                 if r_ is None or any(r_.get('set', {}).get(k) != v for k, v in pit.get('expect_set', {}).items()): patch_stats['rule:' + pit['id']] = 'skipped'; continue
                 r_.setdefault('set', {}).update(pit['set']); ch.append('rule:' + pit['id'])
+            for coll, key in (('accounts', 'accounts_update'), ('openItems', 'open_items_update')):
+                for pit in P.get(key, []):
+                    obj = next((x for x in books.get(coll, []) if x['id'] == pit['id']), None)
+                    if obj is None: patch_stats[f'{coll}:{pit["id"]}'] = 'missing'; continue
+                    exp = pit.get('expect', {})
+                    if any(obj.get(k) != v for k, v in exp.items()): patch_stats[f'{coll}:{pit["id"]}'] = 'skipped (changed in app)'; continue
+                    obj.update(pit['set']); ch.append(f'{coll}:{pit["id"]}'); patch_stats[f'{coll}:{pit["id"]}'] = 'updated'
             patch_stats['changed'] = len(ch); patch_stats['rules_added'] = sum(1 for c in ch if c.startswith('rule:') and c[5:] not in {x['id'] for x in P.get('rules_update', [])})
             if ch: applied.append(pid)
 
