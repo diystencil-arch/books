@@ -55,6 +55,13 @@ def stable_id(r, used):
     while i in used: k += 1; i = f'{base}_{k}'
     used.add(i); return i
 
+def source_id(r, seen):
+    """Stable id of a transactions.csv row: hash of date+amount+vendor+account+receipt_ref (+ occurrence number for
+    exact repeats). Stored on every app transaction as `sid` so tools/append_to_books.py can tell what is already loaded."""
+    base = hashlib.sha1('|'.join([r['date'].strip(), r['amount'].strip(), r['vendor'].strip(), r['account'].strip(), r['receipt_ref'].strip()]).encode()).hexdigest()[:16]
+    seen[base] = seen.get(base, 0) + 1
+    return base if seen[base] == 1 else f'{base}-{seen[base]}'
+
 def build(fin, cfg, template):
     rows = list(csv.DictReader(open(os.path.join(fin, 'transactions.csv'), newline='')))
     props = cfg['properties']
@@ -133,7 +140,7 @@ def build(fin, cfg, template):
         return '7900' if amt < 0 else '4900'
 
     txns, seq, stats = [], 0, {'mortgage_split': 0, 'mortgage_unsplit': 0}
-    used_ids = set()
+    used_ids, seen_sid = set(), {}
     for r in sorted(rows, key=lambda r: r['date']):
         amt = r2(r['amount'])
         tags = [t.strip() for t in (r['tags'] or '').split(';') if t.strip()]
@@ -149,7 +156,7 @@ def build(fin, cfg, template):
         hst = r2(r['tax']) if (r['tax'] or '').strip() not in ('', '0', '0.00') else 0
         memo = '; '.join(x for x in [r['subcategory'].strip(), r['notes'].strip()] if x)
         seq += 1
-        t = {'id': stable_id(r, used_ids), 'seq': seq, 'date': r['date'], 'payee': r['vendor'], 'owner': owner, 'kind': 'entry',
+        t = {'id': stable_id(r, used_ids), 'sid': source_id(r, seen_sid), 'seq': seq, 'date': r['date'], 'payee': r['vendor'], 'owner': owner, 'kind': 'entry',
              'acct': A(fcode), 'amount': amt, 'biz': biz, 'prop': prop, 'tags': tags, 'memo': memo,
              'receipt': os.path.basename(r['receipt_file']) if r['receipt_file'] else '',
              'ded': bool(re.match(r'^(Y|Partial)', r['tax_deductible'] or '')), 'review': ('needs-review' in tags or 'owner-check' in tags),
@@ -197,6 +204,7 @@ def build(fin, cfg, template):
         src['memo'] = 'Transfer between the two chequing accounts (one entry; both statement lines matched by shared bank reference)'
         nm = lambda aid: next((p['name'] for p in cfg['people'] if p['id'] == acc_owner.get(aid)), 'account')
         src['payee'] = 'Transfer: ' + nm(src['acct']) + ' chequing \u2192 ' + nm(dst['acct']) + ' chequing'
+        src['sidAlso'] = [dst['sid']]
         drop_ids.add(dst['id']); pairs += 1
     txns = [t for t in txns if t['id'] not in drop_ids]
     stats['spouse_transfers_paired'] = pairs
@@ -287,6 +295,7 @@ def main():
     ap.add_argument('--iterations', type=int, default=600000)
     ap.add_argument('--passphrase-env', default='DASHBOARD_PASSPHRASE')
     ap.add_argument('--no-encrypt', action='store_true')
+    ap.add_argument('--wipe-app-edits', action='store_true', help='required to overwrite --out: this rebuilds from scratch and LOSES edits made in the app. Use tools/append_to_books.py instead.')
     a = ap.parse_args()
     cfg = json.load(open(a.config or os.path.join(a.finance_dir, 'books_private_config.json')))
     books, stats = build(a.finance_dir, cfg, load_template())
@@ -300,6 +309,7 @@ def main():
         pw = os.environ.get(a.passphrase_env, '')
         if not pw: sys.exit(f'{a.passphrase_env} is not set - nothing encrypted')
         if a.iterations < 600000: sys.exit('iterations must be >= 600000')
+        if os.path.exists(a.out) and not a.wipe_app_edits: sys.exit('refusing to overwrite ' + a.out + ': a rebuild would wipe edits made in the app. Use tools/append_to_books.py (or pass --wipe-app-edits).')
         blob = encrypt(books, pw, a.iterations)
         assert decrypt(blob, pw)['meta']['seq'] == books['meta']['seq']
         os.makedirs(os.path.dirname(a.out), exist_ok=True)

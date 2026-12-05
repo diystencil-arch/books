@@ -1,8 +1,9 @@
 import { h, toast, modal, select, field, confirmBox, downloadBlob } from './ui.js';
-import { S, mutate, undo, changePassphrase, encryptedBytes, unlockBytes, saveNow } from './store.js';
+import { S, mutate, undo, changePassphrase, encryptedBytes, unlockBytes, saveNow, saveBase } from './store.js';
 import { uid } from './ledger.js';
 import { B, ownerOptions, propOptions } from './common.js';
-import { ghConf, saveGhConf, syncToGitHub, fetchRemoteBytes, gitBlobSha } from './sync.js';
+import { ghConf, saveGhConf, syncToGitHub, syncMessage, pullAndMerge, fetchRemoteBytes, gitBlobSha } from './sync.js';
+import { mergeSummary } from './merge.js';
 import { decrypt } from './crypto.js';
 
 export function renderSettings(root) {
@@ -53,15 +54,16 @@ export function renderSettings(root) {
     h('div', { class: 'form-grid' }, field('Repository', repo), field('Branch', branch), field('File path', path), field('Fine-grained token', token)),
     h('div', { class: 'btn-row' },
       h('button', { class: 'btn', onclick: () => { saveGhConf({ repo: repo.value.trim(), branch: branch.value.trim() || 'main', path: path.value.trim() || 'data/books.enc', token: token.value.trim() }); toast('GitHub settings saved in this browser'); } }, 'Save'),
-      h('button', { class: 'btn primary', onclick: async () => { saveGhConf({ repo: repo.value.trim(), branch: branch.value.trim() || 'main', path: path.value.trim() || 'data/books.enc', token: token.value.trim() }); try { await syncToGitHub(); await saveNow(); toast('Synced encrypted books to GitHub'); } catch (e) { toast(e.message); } } }, 'Sync to GitHub now'),
+      h('button', { class: 'btn primary', onclick: async () => { saveGhConf({ repo: repo.value.trim(), branch: branch.value.trim() || 'main', path: path.value.trim() || 'data/books.enc', token: token.value.trim() }); try { await syncToGitHub(); toast(syncMessage(S.lastSyncMerge)); rerender(); } catch (e) { toast(e.message); } } }, 'Sync to GitHub now'),
+      h('button', { class: 'btn', title: 'Fetch the newest GitHub copy and merge it into this browser (keeps your edits, adds new transactions, flags conflicts). Does not push.', onclick: async () => { try { const st = await pullAndMerge(); toast(st ? 'Merged: ' + mergeSummary(st) : 'Already up to date with GitHub'); rerender(); } catch (e) { toast(e.message); } } }, 'Merge GitHub copy'),
       h('button', { class: 'btn', onclick: () => { saveGhConf({ ...ghConf(), token: '' }); token.value = ''; toast('Token removed from this browser'); } }, 'Forget token'),
       h('button', { class: 'btn', title: 'Replace the books in this browser with the encrypted copy on GitHub (needs the same passphrase). Unsynced local edits are discarded.', onclick: async () => {
         if (!await confirmBox('Replace the books in this browser with the GitHub copy? Unsynced local edits will be discarded (export a backup first if unsure).', 'Load GitHub copy')) return;
         const bytes = await fetchRemoteBytes(); if (!bytes) return toast('No encrypted books file found on GitHub');
         const pass = h('input', { type: 'password' });
-        modal('Passphrase for the GitHub copy', field('Passphrase', pass), [{ label: 'Cancel' }, { label: 'Load', cls: 'primary', fn: async () => { try { const r = await decrypt(bytes, pass.value); const sha = await gitBlobSha(bytes); mutate('Loaded GitHub copy', b => { Object.keys(b).forEach(k => delete b[k]); Object.assign(b, r.data); b.meta.baseSha = sha; }); S.books.meta.dirty = false; await saveNow(); toast('Loaded the GitHub copy'); rerender(); } catch (e) { toast(e.message); return false; } } }]);
+        modal('Passphrase for the GitHub copy', field('Passphrase', pass), [{ label: 'Cancel' }, { label: 'Load', cls: 'primary', fn: async () => { try { const r = await decrypt(bytes, pass.value); const sha = await gitBlobSha(bytes); mutate('Loaded GitHub copy', b => { Object.keys(b).forEach(k => delete b[k]); Object.assign(b, r.data); b.meta.baseSha = sha; }); await saveBase(S.books.txns, sha); S.books.meta.dirty = false; await saveNow(); toast('Loaded the GitHub copy'); rerender(); } catch (e) { toast(e.message); return false; } } }]);
       } }, 'Load GitHub copy'),
-      h('button', { class: 'btn', onclick: async () => { if (!await confirmBox('Overwrite the GitHub copy with the books in this browser?', 'Sync anyway')) return; try { await syncToGitHub(undefined, true); await saveNow(); toast('Synced encrypted books to GitHub'); } catch (e) { toast(e.message); } } }, 'Sync anyway')),
+      h('button', { class: 'btn', onclick: async () => { if (!await confirmBox('Overwrite the GitHub copy with the books in this browser?', 'Sync anyway')) return; try { await syncToGitHub(undefined, true); toast('Overwrote the GitHub copy'); rerender(); } catch (e) { toast(e.message); } } }, 'Overwrite GitHub')),
     books.meta.lastSync ? h('p', { class: 'muted small' }, 'Last sync: ' + books.meta.lastSync.replace('T', ' ').slice(0, 19)) : null);
 
   // passphrase

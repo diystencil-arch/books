@@ -1,5 +1,6 @@
 import { h, $, money, toast, modal, confirmBox, select, field, parseCSV, esc } from './ui.js';
 import { S, mutate, undo } from './store.js';
+import { recordDeleted } from './merge.js';
 import { today, idx, r2, uid, acctName, catSummary, amountFor, cleared, isUncategorized, txnBalanced, lockedTxn, hasReconciled, postings } from './ledger.js';
 import { B, acctOptions, fundingFilter, ownerOptions, bizOptions, propOptions, personName, bizName, propLabel, curRange } from './common.js';
 
@@ -77,7 +78,7 @@ export function renderRegister(root, mode = 'all') {
       tg, h('button', { class: 'btn sm', onclick: () => tg.value.trim() && apply('Tag added', t => { t.tags = [...new Set([...(t.tags || []), tg.value.trim()])]; }) }, '+Tag'),
       h('button', { class: 'btn sm', onclick: () => tg.value.trim() && apply('Tag removed', t => { t.tags = (t.tags || []).filter(x => x !== tg.value.trim()); }) }, '−Tag'),
       h('button', { class: 'btn sm', onclick: () => apply('Accepted', t => { t.review = false; t.tags = (t.tags || []).filter(x => x !== 'needs-review'); }) }, 'Mark reviewed'),
-      h('button', { class: 'btn sm danger', onclick: async () => { if (await confirmBox(`Delete ${ids.length} transaction(s)? You can undo.`, 'Delete')) { mutate('Deleted', b => { b.txns = b.txns.filter(t => !RS.sel.has(t.id) || lockedTxn(b, t)); }); RS.sel.clear(); toast('Deleted', { label: 'Undo', fn: () => undo() }); rerender(); } } }, 'Delete'),
+      h('button', { class: 'btn sm danger', onclick: async () => { if (await confirmBox(`Delete ${ids.length} transaction(s)? You can undo.`, 'Delete')) { mutate('Deleted', b => { recordDeleted(b, b.txns.filter(t => RS.sel.has(t.id) && !lockedTxn(b, t))); b.txns = b.txns.filter(t => !RS.sel.has(t.id) || lockedTxn(b, t)); }); RS.sel.clear(); toast('Deleted', { label: 'Undo', fn: () => undo() }); rerender(); } } }, 'Delete'),
       h('button', { class: 'link', onclick: () => { RS.sel.clear(); rerender(); } }, 'Clear'));
   }
 
@@ -235,8 +236,8 @@ export function editTxn(t0, preset = {}, after) {
   };
   const btns = [];
   if (!isNew) {
-    btns.push({ label: 'Delete', cls: 'danger left', fn: async () => { if (lockedTxn(books, t0)) { toast('Locked period'); return false; } mutate('Deleted transaction', b => { b.txns = b.txns.filter(x => x.id !== t.id); }); toast('Deleted', { label: 'Undo', fn: () => { undo(); after && after(); } }); after && after(); } });
-    btns.push({ label: 'Duplicate', fn: () => { const c = JSON.parse(JSON.stringify(t0)); c.id = uid('t'); c.clr = {}; c.review = true; mutate('Duplicated', b => { c.seq = (b.meta.seq = (b.meta.seq || 0) + 1); b.txns.push(c); }); toast('Duplicated (marked for review)', { label: 'Undo', fn: () => { undo(); after && after(); } }); after && after(); } });
+    btns.push({ label: 'Delete', cls: 'danger left', fn: async () => { if (lockedTxn(books, t0)) { toast('Locked period'); return false; } mutate('Deleted transaction', b => { recordDeleted(b, b.txns.filter(x => x.id === t.id)); b.txns = b.txns.filter(x => x.id !== t.id); }); toast('Deleted', { label: 'Undo', fn: () => { undo(); after && after(); } }); after && after(); } });
+    btns.push({ label: 'Duplicate', fn: () => { const c = JSON.parse(JSON.stringify(t0)); c.id = uid('t'); delete c.sid; delete c.sidAlso; delete c.syncedStmt; c.statementRef = ''; c.clr = {}; c.review = true; mutate('Duplicated', b => { c.seq = (b.meta.seq = (b.meta.seq || 0) + 1); b.txns.push(c); }); toast('Duplicated (marked for review)', { label: 'Undo', fn: () => { undo(); after && after(); } }); after && after(); } });
   }
   btns.push({ label: 'Cancel' }, { label: 'Save', cls: 'primary', fn: save });
   modal(isNew ? (preset.transfer ? 'New transfer' : t.kind === 'journal' ? 'New journal entry' : 'New transaction') : 'Edit transaction', body, btns, { wide: true, sticky: true });

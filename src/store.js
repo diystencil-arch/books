@@ -1,5 +1,5 @@
 // In-memory books + encrypted autosave to IndexedDB + undo stack.
-import { encryptWithKey, decrypt, newKey } from './crypto.js';
+import { encryptWithKey, decrypt, decryptWithKey, newKey } from './crypto.js';
 
 const DB = 'books-app', STORE = 'kv';
 function idb() {
@@ -33,18 +33,27 @@ function emit() { S.listeners.forEach(f => f()); }
 
 export async function unlockBytes(bytes, pass) {
   const r = await decrypt(bytes, pass);
-  Object.assign(S, { books: r.data, key: r.key, salt: r.salt, iter: r.iter, undo: [], redo: [] });
+  Object.assign(S, { books: r.data, key: r.key, salt: r.salt, iter: r.iter, pass, undo: [], redo: [] });
   return S.books;
 }
 export async function createNew(books, pass) {
   const k = await newKey(pass);
-  Object.assign(S, { books, key: k.key, salt: k.salt, iter: k.iter, undo: [], redo: [] });
+  Object.assign(S, { books, key: k.key, salt: k.salt, iter: k.iter, pass, undo: [], redo: [] });
   await saveNow();
 }
 export async function changePassphrase(pass) {
   const k = await newKey(pass);
-  Object.assign(S, { key: k.key, salt: k.salt, iter: k.iter });
+  Object.assign(S, { key: k.key, salt: k.salt, iter: k.iter, pass });
   await saveNow();
+}
+// merge base: the transactions exactly as they were in the GitHub copy this browser last loaded/pushed (stays local, encrypted)
+export async function saveBase(txns, sha) {
+  if (!S.key) return;
+  const o = {}; for (const t of txns) o[t.id] = t;
+  await idbSet('books.base', await encryptWithKey({ sha, txns: o }, S.key, S.salt, S.iter));
+}
+export async function loadBase() {
+  try { const b = await idbGet('books.base'); if (!b) return null; const j = await decryptWithKey(b, S.key); return j.sha && j.sha === S.books.meta.baseSha ? j.txns : null; } catch (e) { return null; }
 }
 export async function encryptedBytes() { return encryptWithKey(S.books, S.key, S.salt, S.iter); }
 
@@ -79,4 +88,4 @@ export function redo() {
   S.undo.push({ label: u.label, snap: JSON.stringify(S.books) });
   S.books = JSON.parse(u.snap); scheduleSave(); emit(); S.onUndo && setTimeout(S.onUndo, 0); return u.label;
 }
-export function lock() { Object.assign(S, { books: null, key: null, salt: null, undo: [], redo: [] }); }
+export function lock() { Object.assign(S, { books: null, key: null, salt: null, pass: null, undo: [], redo: [] }); }

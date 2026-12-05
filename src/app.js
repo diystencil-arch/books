@@ -1,9 +1,10 @@
 import { h, $, toast, modal, field, select, confirmBox } from './ui.js';
-import { S, onChange, unlockBytes, createNew, undo, redo, lock, idbGet, saveNow, mutate } from './store.js';
+import { S, onChange, unlockBytes, createNew, undo, redo, lock, idbGet, saveNow, mutate, saveBase, loadBase } from './store.js';
 import { invalidate, uid } from './ledger.js';
 import { COA_TEMPLATE } from './coa_template.js';
 import { B, ownerOptions, years } from './common.js';
-import { fetchRemoteBytes, syncToGitHub, ghConf, gitBlobSha } from './sync.js';
+import { fetchRemoteBytes, syncToGitHub, syncMessage, mergeRemoteBytes, ghConf, gitBlobSha } from './sync.js';
+import { mergeSummary } from './merge.js';
 import { decrypt } from './crypto.js';
 import { renderDashboard } from './dashboard.js';
 import { renderRegister, renderRules, setRegisterFilter } from './register.js';
@@ -40,19 +41,22 @@ function showUnlock(local, remote) {
       const L = await tryDec(local), R = await tryDec(remote);
       if (!L && !R) throw new Error('Wrong passphrase');
       const rsha = remote ? await gitBlobSha(remote) : '';
-      let use = L || R, note = '';
+      let use = L || R, note = '', mergeIt = false;
       if (L && R) {
         const lm = L.data.meta || {};
         if (lm.baseSha && lm.baseSha === rsha) use = L;                       // same GitHub version as the one this copy came from
         else if (!lm.dirty) { use = R; note = 'Loaded the newer encrypted books from GitHub.'; }   // no unsynced edits: take the new data
-        else { use = L; note = 'WARNING: newer books exist on GitHub, but this browser has unsynced edits, so they were kept. Export a backup, then use Settings → "Load GitHub copy" to take the newer data (your local edits would be discarded).'; }
+        else { use = L; mergeIt = true; }                                   // unsynced local edits AND newer remote: real merge below
       } else if (!L && R) { use = R; }
       await unlockBytes(use.bytes, pass.value);
+      let mergeStats = null;
+      if (mergeIt) { mergeStats = await mergeRemoteBytes(remote, rsha); S.books.meta.dirty = true; note = 'Merged the newer GitHub copy into your unsynced edits: ' + mergeSummary(mergeStats) + '. Sync to GitHub to publish the result.'; }
       if (use === R) { S.books.meta.baseSha = rsha; S.books.meta.dirty = false; await saveNow(); }
       else if (remote && !S.books.meta.baseSha && !S.books.meta.dirty && L && rsha) { S.books.meta.baseSha = rsha; await saveNow(); }
-      S.staleRemote = !!(L && R && use === L && S.books.meta.baseSha !== rsha);
+      if (use === R) await saveBase(R.data.txns, rsha);
+      else if (!mergeIt && S.books.meta.baseSha === rsha && !S.books.meta.dirty && !(await loadBase())) await saveBase(S.books.txns, rsha);
       S.remoteBytes = remote || null; S.remoteSha = rsha;
-      if (note) setTimeout(() => (note.startsWith('WARNING') ? modal('Newer books on GitHub', h('p', null, note), [{ label: 'OK', cls: 'primary' }]) : toast(note)), 500);
+      if (note) setTimeout(() => (mergeStats ? modal('Merged with the newer GitHub copy', h('div', null, h('p', null, note), mergeStats.conflicts ? h('p', null, 'Conflicting transactions are flagged in For review with a "merge-conflict" tag; your version was kept and the GitHub values are listed in the memo.') : null), [{ label: 'OK', cls: 'primary', fn: () => { if (mergeStats.conflicts) location.hash = '#/review'; } }]) : toast(note)), 500);
       startApp();
     } catch (x) { err.textContent = x.message; btn.disabled = false; btn.textContent = 'Unlock'; pass.select(); }
   } }, field('Passphrase', pass), err, btn);
@@ -117,7 +121,7 @@ function layout() {
     h('button', { class: 'btn sm', id: 'undo-btn', title: 'Undo (Ctrl+Z)', onclick: () => { const l = undo(); l ? toast('Undid: ' + l) : toast('Nothing to undo'); } }, '↶ Undo'),
     h('button', { class: 'btn sm', title: 'Redo', onclick: () => { const l = redo(); if (l) toast('Redid: ' + l); } }, '↷'),
     h('span', { class: 'save-state small muted', id: 'save-state' }),
-    h('button', { class: 'btn sm primary', onclick: async () => { try { await syncToGitHub(); await saveNow(); toast('Synced encrypted books to GitHub'); } catch (e) { toast(e.message); } } }, 'Sync to GitHub'),
+    h('button', { class: 'btn sm primary', onclick: async () => { try { await syncToGitHub(); toast(syncMessage(S.lastSyncMerge)); window.dispatchEvent(new Event('hashchange')); } catch (e) { toast(e.message); } } }, 'Sync to GitHub'),
     h('button', { class: 'btn sm', title: 'Lock', onclick: async () => { await saveNow(); lock(); location.hash = ''; boot(); } }, '🔒 Lock'));
   app.replaceChildren(h('div', { class: 'shell' }, nav, h('div', { class: 'main' }, S.books.meta.demo ? h('div', { class: 'demo-banner' }, 'EXAMPLE DATA — demo books, not real figures') : null, top, h('main', { id: 'view' }))));
   updateTop();
