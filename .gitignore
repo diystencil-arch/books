@@ -1,0 +1,17 @@
+# Never commit plaintext data. Only data/books.enc (encrypted) is allowed.
+*.csv
+*.json
+*.jpg
+*.jpeg
+*.png
+*.pdf
+*.xlsx
+*.xls
+*.journal
+*.zip
+*.txt
+data/*
+!data/books.enc
+node_modules/
+__pycache__/
+.env*
