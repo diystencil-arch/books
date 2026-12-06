@@ -207,8 +207,16 @@ def main():
                     exp = pit.get('expect', {})
                     if any(obj.get(k) != v for k, v in exp.items()): patch_stats[f'{coll}:{pit["id"]}'] = 'skipped (changed in app)'; continue
                     obj.update(pit['set']); ch.append(f'{coll}:{pit["id"]}'); patch_stats[f'{coll}:{pit["id"]}'] = 'updated'
+            for coll, key in (('accounts', 'accounts_add'), ('openItems', 'open_items_add')):
+                for pit in P.get(key, []):
+                    if any(x.get('id') == pit['id'] for x in books.get(coll, [])):
+                        patch_stats[f'{coll}:{pit["id"]}'] = 'already present'; continue
+                    books.setdefault(coll, []).append(pit); ch.append(f'{coll}:{pit["id"]}'); patch_stats[f'{coll}:{pit["id"]}'] = 'added'
             patch_stats['changed'] = len(ch); patch_stats['rules_added'] = sum(1 for c in ch if c.startswith('rule:') and c[5:] not in {x['id'] for x in P.get('rules_update', [])})
             if ch: applied.append(pid)
+
+    # funding accounts added by a patch must be visible to the new-row validator
+    acct_ids = {x['id'] for x in books['accounts']}
 
     # 4. new rows: dedupe against receipts already in the app, validate, append
     seq = int(books['meta'].get('seq') or 0); seq = max([seq] + [int(t.get('seq') or 0) for t in T])
