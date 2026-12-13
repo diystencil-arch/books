@@ -84,6 +84,25 @@ def main():
     mapped, _ = es.build(a.finance_dir, cfg, es.load_template())
     M = sorted(mapped['txns'], key=lambda t: t['seq'])
 
+    base_rows = None; relink = {}; relinked = 0
+    if a.apply_csv_changes and a.baseline_csv:
+        import csv as _csv
+        base_rows = list(_csv.DictReader(open(a.baseline_csv, newline='')))
+        cur_rows = list(_csv.DictReader(open(os.path.join(a.finance_dir, 'transactions.csv'), newline='')))
+        def _sids(rows):
+            seen, out = {}, []
+            for r in sorted(rows, key=lambda r: r['date']):
+                out.append((r, es.source_id(r, seen)))
+            return out
+        bs, cs = _sids(base_rows), _sids(cur_rows)
+        bset = {x for _, x in bs}; cset = {x for _, x in cs}
+        gone = [(r, x) for r, x in bs if x not in cset]; fresh = [(r, x) for r, x in cs if x not in bset]
+        ident = lambda r: (r['date'].strip(), r['amount'].strip(), r['vendor'].strip(), r['receipt_ref'].strip(), r['receipt_file'].strip())
+        for r, ns in fresh:
+            cands = [x for br, x in gone if ident(br) == ident(r)]
+            if len(cands) == 1 and sum(1 for r2, _ in fresh if ident(r2) == ident(r)) == 1:
+                relink[ns] = cands[0]
+
     dele = books.get('deleted') or []
     dead_ids = {d['id'] for d in dele if isinstance(d, dict) and d.get('id')}
     dead_sids = {s for d in dele if isinstance(d, dict) for s in ([d.get('sid')] + list(d.get('sidAlso') or [])) if s}
@@ -125,6 +144,15 @@ def main():
                 if m.get('sidAlso'): e['sidAlso'] = list(m['sidAlso'])
                 for k in keys: by_sid[k] = e
                 backfilled += 1
+        if e is None and m['sid'] in relink and relink[m['sid']] in by_sid:
+            e = by_sid[relink[m['sid']]]          # same CSV row, sid changed because a key field (e.g. the card) was corrected
+            if id(e) not in claimed:
+                e.setdefault('sidAlso', [])
+                if e.get('sid') and e['sid'] not in e['sidAlso']: e['sidAlso'].append(e['sid'])
+                e['sidAlso'] = [x for x in e['sidAlso'] if x != m['sid']]
+                e['sid'] = m['sid']; by_sid[m['sid']] = e; relinked += 1
+            else:
+                e = None
         if e is None:
             new.append(m); continue
         claimed.add(id(e)); present += 1; pair_of[m['sid']] = (m, e)
@@ -160,12 +188,19 @@ def main():
                     'acct': t.get('acct'), 'amount': round(float(t.get('amount', 0)), 2), 'memo': (t.get('memo') or '')}
         for m_ in M:
             e = by_sid.get(m_['sid'])
-            if e is None or m_['sid'] not in O or m_.get('twinOf'): continue
-            o_ = O[m_['sid']]
+            okey = m_['sid'] if m_['sid'] in O else relink.get(m_['sid'])
+            if e is None or okey not in O or m_.get('twinOf'): continue
+            o_ = O[okey]
             if tracked(o_) == tracked(m_): continue
             upd['rows_changed_in_csv'] += 1
             if tracked(e) != tracked(o_): upd['skipped_user_edited'] += 1; continue          # the user touched this row in the app
             if any(x['cat'] not in acct_ids for x in m_['splits']): upd['skipped_missing_account'] += 1; continue
+            if m_['acct'] in acct_ids:
+                if e.get('acct') != m_['acct'] and (e.get('clr') or {}).get(e.get('acct')):
+                    e['clr'][m_['acct']] = e['clr'].pop(e.get('acct'))
+                e['acct'] = m_['acct']
+            for k in ('payment_method', 'receipt_ref'):
+                if k in (m_.get('src') or {}): e.setdefault('src', {})[k] = m_['src'][k]
             for k in ('owner', 'biz', 'prop', 'ded', 'review'): e[k] = m_[k]
             e['tags'] = list(m_['tags']); e['splits'] = [dict(x) for x in m_['splits']]
             if e.get('memo') == o_.get('memo'): e['memo'] = m_['memo']
@@ -267,7 +302,7 @@ def main():
     names = {x['id']: x['name'] for x in books['accounts']}
     stats = {'csv_rows_mapped': len(M), 'already_in_books': present, 'sid_backfilled': backfilled, 'new_rows_added': added,
              'matched_existing_receipts': matched, 'possible_duplicates_flagged': dup_flag, 'reconciled_status_updates': status_updates,
-             'skipped_deleted_in_app': skipped_deleted, 'partial_pairs_skipped': partial, 'unknown_account_or_category': fixed_cats,
+             'skipped_deleted_in_app': skipped_deleted, 'relinked_sid_changed': relinked, 'partial_pairs_skipped': partial, 'unknown_account_or_category': fixed_cats,
              'added_by_account_month': {f'{ac}|{mo}': n for (ac, mo), n in sorted(added_by.items())}}
     stats.update(upd); stats['patch'] = patch_stats
     changed = added + backfilled + status_updates + matched + upd['rows_updated'] + (1 if patch_stats.get('changed') else 0)
