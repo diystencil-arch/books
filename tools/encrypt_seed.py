@@ -107,7 +107,7 @@ def build(fin, cfg, template):
     primary_biz = {}
     for b_ in cfg['businesses']:
         if b_.get('type') == 't2125' and not b_.get('vehicle') and b_.get('owner') and b_['owner'] not in primary_biz: primary_biz[b_['owner']] = b_['id']
-    OWNER_BIZ_CATS = ('Meals & Entertainment', 'Supplies', 'Other Business Expenses')   # business costs with no business named: the owner's main business
+    OWNER_BIZ_CATS = ('Meals & Entertainment', 'Supplies', 'Other Business Expenses', 'Vehicle/Fuel')   # business costs with no business named: the owner's main business
     acc_owner0 = {'a' + f['code']: f.get('owner', '') for f in cfg['funding_accounts']}
 
     def biz_of(r, tags, prop, owner=''):
@@ -143,6 +143,8 @@ def build(fin, cfg, template):
         if c == 'Supplies' and biz != 'personal': return '5170'
         if c == 'Other Business Expenses' and biz != 'personal': return '5300'
         if c == 'Vehicle/Turo':
+            return '5285' if 'fuel' in sub.lower() else '5280'
+        if c == 'Vehicle/Fuel' and biz != 'personal':
             return '5285' if 'fuel' in sub.lower() else '5280'
         if c == 'Materials' and biz == 'etsy': return '5000'
         if c == 'Postage & Shipping' and biz == 'etsy': return '5270'
